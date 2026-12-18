@@ -1,0 +1,51 @@
+# One template, two environments in two Regions of the same account.
+#   sam build && sam deploy --config-env test
+#   sam build && sam deploy --config-env prod      (same template, no edits)
+# Everything that differs between environments is a parameter below, never a template edit.
+# Rider and sender emails here are placeholders: override them at deploy time (see README).
+# This file must never contain a password, token or key.
+version = 0.1
+
+[default.global.parameters]
+stack_name = "onward-test"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+
+# ---------------------------------------------------------------- test (deployed)
+[test.deploy.parameters]
+stack_name = "onward-test"
+region = "eu-west-1"
+s3_prefix = "onward-test"
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+fail_on_empty_changeset = false
+parameter_overrides = "ProjectName=onward Stage=test GitHubBranch=main RiderEmails=rider1@example.com,rider2@example.com SenderEmail=noreply@example.com"
+tags = "Project=onward Environment=test Application=order-delivery ManagedBy=sam"
+
+[test.sync.parameters]
+stack_name = "onward-test"
+region = "eu-west-1"
+watch = true
+
+# ---------------------------------------------------------------- prod (deployable, not deployed)
+[prod.deploy.parameters]
+stack_name = "onward-prod"
+region = "eu-central-1"
+s3_prefix = "onward-prod"
+resolve_s3 = true
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+fail_on_empty_changeset = false
+parameter_overrides = "ProjectName=onward Stage=prod GitHubBranch=main RiderEmails=rider1@example.com,rider2@example.com SenderEmail=noreply@example.com"
+tags = "Project=onward Environment=prod Application=order-delivery ManagedBy=sam"

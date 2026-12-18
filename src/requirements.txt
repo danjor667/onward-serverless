@@ -1,0 +1,2 @@
+# Runtime dependencies for every Lambda function.
+# boto3/botocore are provided by the Lambda Python runtime, so nothing is bundled.

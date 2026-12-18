@@ -1,0 +1,27 @@
+# build output
+.aws-sam/
+packaged*.yaml
+
+# generated per environment (public ids only, rebuilt by Amplify)
+frontend/public/config.js
+
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+
+# secrets: never commit
+.env
+.env.*
+*.pem
+*token*
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# course material
+*.pdf

@@ -1,0 +1,165 @@
+# SAM pipeline (GitHub Actions, OIDC - no long-lived AWS keys anywhere).
+# Created to match `sam pipeline init` output. The role and bucket values come from
+# `sam pipeline bootstrap` (one run per stage/Region) and are stored as GitHub
+# repository *variables* (not secrets: they are ARNs and names, not credentials).
+#
+# Push to main -> test, then build and deploy test.
+# Production deploys only when started by hand (Actions -> Run workflow -> deploy_prod),
+# from the same template and the same build, with only parameters changing.
+name: Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy_prod:
+        description: Also deploy to production
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  SAM_TEMPLATE: template.yaml
+  PYTHON_VERSION: "3.14"
+  PROJECT_NAME: onward
+  TESTING_STACK_NAME: onward-test
+  TESTING_REGION: ${{ vars.TESTING_REGION }}
+  TESTING_PIPELINE_EXECUTION_ROLE: ${{ vars.TESTING_PIPELINE_EXECUTION_ROLE }}
+  TESTING_CLOUDFORMATION_EXECUTION_ROLE: ${{ vars.TESTING_CLOUDFORMATION_EXECUTION_ROLE }}
+  TESTING_ARTIFACTS_BUCKET: ${{ vars.TESTING_ARTIFACTS_BUCKET }}
+  PROD_STACK_NAME: onward-prod
+  PROD_REGION: ${{ vars.PROD_REGION }}
+  PROD_PIPELINE_EXECUTION_ROLE: ${{ vars.PROD_PIPELINE_EXECUTION_ROLE }}
+  PROD_CLOUDFORMATION_EXECUTION_ROLE: ${{ vars.PROD_CLOUDFORMATION_EXECUTION_ROLE }}
+  PROD_ARTIFACTS_BUCKET: ${{ vars.PROD_ARTIFACTS_BUCKET }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+      - run: sam validate --lint --template ${SAM_TEMPLATE} --region eu-west-1
+
+  build-and-package:
+    if: github.event_name != 'pull_request'
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - run: sam build --template ${SAM_TEMPLATE}
+
+      - name: Assume the testing pipeline role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.TESTING_REGION }}
+          role-to-assume: ${{ env.TESTING_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: testing-packaging
+          role-duration-seconds: 3600
+      - run: |
+          sam package --s3-bucket ${TESTING_ARTIFACTS_BUCKET} --region ${TESTING_REGION} \
+            --output-template-file packaged-testing.yaml
+
+      - name: Assume the prod pipeline role
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.PROD_REGION }}
+          role-to-assume: ${{ env.PROD_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: prod-packaging
+          role-duration-seconds: 3600
+      - run: |
+          sam package --s3-bucket ${PROD_ARTIFACTS_BUCKET} --region ${PROD_REGION} \
+            --output-template-file packaged-prod.yaml
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packaged
+          path: packaged-*.yaml
+
+  deploy-testing:
+    if: github.event_name != 'pull_request'
+    needs: [build-and-package]
+    runs-on: ubuntu-latest
+    environment: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaged
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.TESTING_REGION }}
+          role-to-assume: ${{ env.TESTING_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: testing-deployment
+          role-duration-seconds: 3600
+      - run: |
+          sam deploy --stack-name ${TESTING_STACK_NAME} \
+            --template packaged-testing.yaml \
+            --capabilities CAPABILITY_IAM \
+            --region ${TESTING_REGION} \
+            --s3-bucket ${TESTING_ARTIFACTS_BUCKET} \
+            --no-fail-on-empty-changeset \
+            --no-confirm-changeset \
+            --role-arn ${TESTING_CLOUDFORMATION_EXECUTION_ROLE} \
+            --tags Project=${PROJECT_NAME} Environment=test Application=order-delivery ManagedBy=sam \
+            --parameter-overrides \
+              ProjectName=${PROJECT_NAME} Stage=test GitHubBranch=main \
+              "RiderEmails=${{ vars.RIDER_EMAILS }}" \
+              "SenderEmail=${{ vars.SENDER_EMAIL }}" \
+              "GitHubRepositoryUrl=${{ github.server_url }}/${{ github.repository }}"
+
+  deploy-prod:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_prod
+    needs: [deploy-testing]
+    runs-on: ubuntu-latest
+    environment: production # add required reviewers on this environment for a manual gate
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/setup-sam@v2
+        with:
+          use-installer: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: packaged
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.PROD_REGION }}
+          role-to-assume: ${{ env.PROD_PIPELINE_EXECUTION_ROLE }}
+          role-session-name: prod-deployment
+          role-duration-seconds: 3600
+      - run: |
+          sam deploy --stack-name ${PROD_STACK_NAME} \
+            --template packaged-prod.yaml \
+            --capabilities CAPABILITY_IAM \
+            --region ${PROD_REGION} \
+            --s3-bucket ${PROD_ARTIFACTS_BUCKET} \
+            --no-fail-on-empty-changeset \
+            --no-confirm-changeset \
+            --role-arn ${PROD_CLOUDFORMATION_EXECUTION_ROLE} \
+            --tags Project=${PROJECT_NAME} Environment=prod Application=order-delivery ManagedBy=sam \
+            --parameter-overrides \
+              ProjectName=${PROJECT_NAME} Stage=prod GitHubBranch=main \
+              "RiderEmails=${{ vars.RIDER_EMAILS }}" \
+              "SenderEmail=${{ vars.SENDER_EMAIL }}" \
+              "GitHubRepositoryUrl=${{ github.server_url }}/${{ github.repository }}"
