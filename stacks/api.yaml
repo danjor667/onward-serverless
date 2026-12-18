@@ -1,0 +1,177 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Onward - public HTTP API. Every route needs a valid Cognito ID token (JWT authorizer);
+  roles are checked in code. The functions live in their parts (orders.yaml,
+  deliveries.yaml); this stack only routes to them.
+
+Parameters:
+  ProjectName:
+    Type: String
+  Stage:
+    Type: String
+  UserPoolId:
+    Type: String
+  UserPoolClientId:
+    Type: String
+  LocalDevOrigin:
+    Type: String
+  WebOrigin:
+    Type: String
+    Default: ""
+    Description: Hosted frontend origin allowed by CORS. Empty when there is none.
+  PlaceOrderFunctionArn:
+    Type: String
+  ListOrdersFunctionArn:
+    Type: String
+  ListOpenDeliveriesFunctionArn:
+    Type: String
+  PhotoUploadUrlFunctionArn:
+    Type: String
+
+Conditions:
+  HasWebOrigin: !Not [!Equals [!Ref WebOrigin, ""]]
+
+Resources:
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Sub ${ProjectName}-${Stage}-api
+      Description: Onward API. Every route needs a valid Cognito ID token; roles are checked in code.
+      ProtocolType: HTTP
+      CorsConfiguration:
+        AllowOrigins: !If
+          - HasWebOrigin
+          - [!Ref WebOrigin, !Ref LocalDevOrigin]
+          - [!Ref LocalDevOrigin]
+        AllowHeaders: [authorization, content-type]
+        AllowMethods: [GET, POST, OPTIONS]
+        MaxAge: 600
+
+  DefaultStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+
+  CognitoAuthorizer:
+    Type: AWS::ApiGatewayV2::Authorizer
+    Properties:
+      ApiId: !Ref HttpApi
+      Name: cognito-jwt
+      AuthorizerType: JWT
+      IdentitySource: [$request.header.Authorization]
+      JwtConfiguration:
+        Issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPoolId}
+        Audience: [!Ref UserPoolClientId]
+
+  # ---------------------------------------------------------------- POST /orders
+  PlaceOrderIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Ref PlaceOrderFunctionArn
+      PayloadFormatVersion: "2.0"
+
+  PlaceOrderRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /orders
+      Target: !Sub integrations/${PlaceOrderIntegration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+
+  PlaceOrderPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref PlaceOrderFunctionArn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/orders
+
+  # ---------------------------------------------------------------- GET /orders
+  ListOrdersIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Ref ListOrdersFunctionArn
+      PayloadFormatVersion: "2.0"
+
+  ListOrdersRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /orders
+      Target: !Sub integrations/${ListOrdersIntegration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+
+  ListOrdersPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ListOrdersFunctionArn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/GET/orders
+
+  # ---------------------------------------------------------------- GET /deliveries
+  ListOpenDeliveriesIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Ref ListOpenDeliveriesFunctionArn
+      PayloadFormatVersion: "2.0"
+
+  ListOpenDeliveriesRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: GET /deliveries
+      Target: !Sub integrations/${ListOpenDeliveriesIntegration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+
+  ListOpenDeliveriesPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref ListOpenDeliveriesFunctionArn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/GET/deliveries
+
+  # ---------------------------------------------------------------- POST /deliveries/{orderId}/photo
+  PhotoUploadUrlIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Ref PhotoUploadUrlFunctionArn
+      PayloadFormatVersion: "2.0"
+
+  PhotoUploadUrlRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: POST /deliveries/{orderId}/photo
+      Target: !Sub integrations/${PhotoUploadUrlIntegration}
+      AuthorizationType: JWT
+      AuthorizerId: !Ref CognitoAuthorizer
+
+  PhotoUploadUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref PhotoUploadUrlFunctionArn
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/POST/deliveries/*/photo
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}

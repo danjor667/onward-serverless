@@ -2,7 +2,7 @@ AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
   Onward Logistics - serverless, event-driven ordering and delivery.
-  Parts: identity, orders, deliveries, rider alerts, customer alerts, web frontend.
+  Root stack: one nested stack per part (stacks/*.yaml), plus the Amplify frontend.
   Parts never call each other: they announce facts on an EventBridge bus and each
   consumer reads its own SQS queue (with a dead-letter queue).
 
@@ -52,903 +52,95 @@ Parameters:
 
 Conditions:
   DeployFrontend: !Not [!Equals [!Ref GitHubRepositoryUrl, ""]]
-  ManageSenderIdentity: !Equals [!Ref CreateSenderIdentity, "true"]
   IsProd: !Equals [!Ref Stage, prod]
 
-Globals:
-  Function:
-    Runtime: python3.14
-    Architectures: [arm64]
-    MemorySize: 256
-    Timeout: 10
-    CodeUri: src/
-    LoggingConfig:
-      LogFormat: JSON
-    Environment:
-      Variables:
-        STAGE: !Ref Stage
-
 Resources:
-  # ---------------------------------------------------------------- shared event bus
-  EventBus:
-    Type: AWS::Events::EventBus
+  # ---------------------------------------------------------------- parts (nested stacks)
+  Events:
+    Type: AWS::Serverless::Application
     Properties:
-      Name: !Sub ${ProjectName}-${Stage}-events
+      Location: stacks/events.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Stage: !Ref Stage
 
-  EventArchive:
-    Type: AWS::Events::Archive
+  RiderAlerts:
+    Type: AWS::Serverless::Application
     Properties:
-      ArchiveName: !Sub ${ProjectName}-${Stage}-events
-      Description: Every business event, kept 14 days so it can be replayed.
-      SourceArn: !GetAtt EventBus.Arn
-      RetentionDays: 14
+      Location: stacks/rider-alerts.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Stage: !Ref Stage
+        MaxReceiveCount: !Ref MaxReceiveCount
+        EventBusName: !GetAtt Events.Outputs.EventBusName
 
-  # ---------------------------------------------------------------- identity
-  UserPool:
-    Type: AWS::Cognito::UserPool
+  Identity:
+    Type: AWS::Serverless::Application
     Properties:
-      UserPoolName: !Sub ${ProjectName}-${Stage}-users
-      UsernameAttributes: [email]
-      AutoVerifiedAttributes: [email]
-      AdminCreateUserConfig:
-        AllowAdminCreateUserOnly: false # customers sign up; riders are only ever added by admins
-        InviteMessageTemplate:
-          EmailSubject: Your Onward rider account
-          EmailMessage: >-
-            Welcome to Onward Logistics. Sign in to the Onward app with {username}
-            and the temporary password {####}. You will choose your own password at first sign-in.
-      Policies:
-        PasswordPolicy:
-          MinimumLength: 8
-          RequireLowercase: true
-          RequireUppercase: true
-          RequireNumbers: true
-          RequireSymbols: false
-          TemporaryPasswordValidityDays: 7
-      AccountRecoverySetting:
-        RecoveryMechanisms:
-          - Name: verified_email
-            Priority: 1
+      Location: stacks/identity.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Stage: !Ref Stage
+        RiderEmails: !Join [",", !Ref RiderEmails]
+        RiderTopicArn: !GetAtt RiderAlerts.Outputs.RiderAlertsTopicArn
 
-  UserPoolClient:
-    Type: AWS::Cognito::UserPoolClient
+  Orders:
+    Type: AWS::Serverless::Application
     Properties:
-      ClientName: !Sub ${ProjectName}-${Stage}-web
-      UserPoolId: !Ref UserPool
-      GenerateSecret: false
-      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
-      PreventUserExistenceErrors: ENABLED
-      ReadAttributes: [email, email_verified]
-      WriteAttributes: [email]
-      IdTokenValidity: 60
-      AccessTokenValidity: 60
-      RefreshTokenValidity: 1
-      TokenValidityUnits:
-        IdToken: minutes
-        AccessToken: minutes
-        RefreshToken: days
+      Location: stacks/orders.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Stage: !Ref Stage
+        MaxReceiveCount: !Ref MaxReceiveCount
+        EventBusName: !GetAtt Events.Outputs.EventBusName
+        EventBusArn: !GetAtt Events.Outputs.EventBusArn
 
-  CustomersGroup:
-    Type: AWS::Cognito::UserPoolGroup
+  Deliveries:
+    Type: AWS::Serverless::Application
     Properties:
-      GroupName: customers
-      Description: Self-registered customers
-      UserPoolId: !Ref UserPool
+      Location: stacks/deliveries.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Stage: !Ref Stage
+        MaxReceiveCount: !Ref MaxReceiveCount
+        EventBusName: !GetAtt Events.Outputs.EventBusName
+        EventBusArn: !GetAtt Events.Outputs.EventBusArn
+        LocalDevOrigin: !Ref LocalDevOrigin
+        WebOrigin: !If [DeployFrontend, !Sub "https://${GitHubBranch}.${AmplifyApp.DefaultDomain}", ""]
 
-  RidersGroup:
-    Type: AWS::Cognito::UserPoolGroup
+  CustomerAlerts:
+    Type: AWS::Serverless::Application
     Properties:
-      GroupName: riders
-      Description: Riders created by Onward. Nobody can join this group by signing up.
-      UserPoolId: !Ref UserPool
+      Location: stacks/customer-alerts.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Stage: !Ref Stage
+        MaxReceiveCount: !Ref MaxReceiveCount
+        EventBusName: !GetAtt Events.Outputs.EventBusName
+        UserPoolId: !GetAtt Identity.Outputs.UserPoolId
+        UserPoolArn: !GetAtt Identity.Outputs.UserPoolArn
+        SenderEmail: !Ref SenderEmail
+        CreateSenderIdentity: !Ref CreateSenderIdentity
 
-  PostConfirmationFunction:
-    Type: AWS::Serverless::Function
+  Api:
+    Type: AWS::Serverless::Application
     Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-identity-post-confirmation
-      Description: Puts every self sign-up in the customers group
-      Handler: identity.post_confirmation.handler
-      Environment:
-        Variables:
-          CUSTOMERS_GROUP: customers
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: cognito-idp:AdminAddUserToGroup
-              # Wildcard avoids a circular reference (the pool references this function).
-              Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
-            - Effect: Allow
-              Action: ses:VerifyEmailIdentity
-              Resource: "*"
-      Events:
-        Confirmed:
-          Type: Cognito
-          Properties:
-            UserPool: !Ref UserPool
-            Trigger: PostConfirmation
-
-  SeedRidersFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-identity-seed-riders
-      Description: Custom resource that creates rider accounts and alert subscriptions
-      Handler: identity.seed_riders.handler
-      Timeout: 120
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: [cognito-idp:AdminCreateUser, cognito-idp:AdminAddUserToGroup]
-              Resource: !GetAtt UserPool.Arn
-            - Effect: Allow
-              Action: [sns:Subscribe, sns:ListSubscriptionsByTopic]
-              Resource: !Ref RiderAlertsTopic
-
-  SeedRiders:
-    Type: Custom::SeedRiders
-    Properties:
-      ServiceToken: !GetAtt SeedRidersFunction.Arn
-      UserPoolId: !Ref UserPool
-      RidersGroup: !Ref RidersGroup
-      RiderTopicArn: !Ref RiderAlertsTopic
-      RiderEmails: !Ref RiderEmails
-
-  # ---------------------------------------------------------------- public HTTP API
-  HttpApi:
-    Type: AWS::Serverless::HttpApi
-    Properties:
-      Description: Onward API. Every route needs a valid Cognito ID token; roles are checked in code.
-      Auth:
-        DefaultAuthorizer: CognitoJwt
-        Authorizers:
-          CognitoJwt:
-            IdentitySource: $request.header.Authorization
-            JwtConfiguration:
-              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
-              audience:
-                - !Ref UserPoolClient
-      CorsConfiguration:
-        # A plain list: SAM mis-translates an !If around the whole list (the CORS block is lost).
-        AllowOrigins:
-          - !Ref LocalDevOrigin
-          - !If [DeployFrontend, !Sub "https://${GitHubBranch}.${AmplifyApp.DefaultDomain}", !Ref AWS::NoValue]
-        AllowHeaders: [authorization, content-type]
-        AllowMethods: [GET, POST, OPTIONS]
-        MaxAge: 600
-      DefaultRouteSettings:
-        ThrottlingBurstLimit: 50
-        ThrottlingRateLimit: 25
-
-  # ---------------------------------------------------------------- orders part
-  OrdersTable:
-    Type: AWS::DynamoDB::Table
-    Properties:
-      TableName: !Sub ${ProjectName}-${Stage}-orders
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - { AttributeName: customerId, AttributeType: S }
-        - { AttributeName: orderId, AttributeType: S }
-      KeySchema:
-        - { AttributeName: customerId, KeyType: HASH }
-        - { AttributeName: orderId, KeyType: RANGE }
-      StreamSpecification:
-        StreamViewType: NEW_IMAGE
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
-
-  PlaceOrderFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-orders-place
-      Description: POST /orders - customers place an order
-      Handler: orders.place_order.handler
-      Environment:
-        Variables:
-          ORDERS_TABLE: !Ref OrdersTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: dynamodb:PutItem
-              Resource: !GetAtt OrdersTable.Arn
-      Events:
-        Api:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref HttpApi
-            Path: /orders
-            Method: POST
-
-  ListOrdersFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-orders-list
-      Description: GET /orders - a customer's own orders
-      Handler: orders.list_orders.handler
-      Environment:
-        Variables:
-          ORDERS_TABLE: !Ref OrdersTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: dynamodb:Query
-              Resource: !GetAtt OrdersTable.Arn
-      Events:
-        Api:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref HttpApi
-            Path: /orders
-            Method: GET
-
-  OrdersOutboxMapperFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-orders-outbox-mapper
-      Description: Pipe enrichment - new order row to OrderPlaced detail
-      Handler: orders.outbox_mapper.handler
-
-  OrdersOutboxDLQ:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-orders-outbox-dlq
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  OrdersOutboxPipeRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: pipes.amazonaws.com }
-            Action: sts:AssumeRole
-            Condition:
-              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
-      Policies:
-        - PolicyName: outbox
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator]
-                Resource: !GetAtt OrdersTable.StreamArn
-              - Effect: Allow
-                Action: dynamodb:ListStreams
-                Resource: "*"
-              - Effect: Allow
-                Action: lambda:InvokeFunction
-                Resource: !GetAtt OrdersOutboxMapperFunction.Arn
-              - Effect: Allow
-                Action: events:PutEvents
-                Resource: !GetAtt EventBus.Arn
-              - Effect: Allow
-                Action: sqs:SendMessage
-                Resource: !GetAtt OrdersOutboxDLQ.Arn
-
-  OrdersOutboxPipe:
-    Type: AWS::Pipes::Pipe
-    Properties:
-      Name: !Sub ${ProjectName}-${Stage}-orders-outbox
-      Description: Announces every saved order as OrderPlaced (transactional outbox via the table stream)
-      RoleArn: !GetAtt OrdersOutboxPipeRole.Arn
-      Source: !GetAtt OrdersTable.StreamArn
-      SourceParameters:
-        DynamoDBStreamParameters:
-          StartingPosition: TRIM_HORIZON
-          BatchSize: 1
-          MaximumRetryAttempts: 100
-          MaximumRecordAgeInSeconds: -1
-          DeadLetterConfig:
-            Arn: !GetAtt OrdersOutboxDLQ.Arn
-        FilterCriteria:
-          Filters:
-            - Pattern: '{"eventName":["INSERT"]}'
-      Enrichment: !GetAtt OrdersOutboxMapperFunction.Arn
-      Target: !GetAtt EventBus.Arn
-      TargetParameters:
-        EventBridgeEventBusParameters:
-          Source: !Sub ${ProjectName}.orders
-          DetailType: OrderPlaced
-
-  OrderStatusDLQ:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-order-status-dlq
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  OrderStatusQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-order-status
-      VisibilityTimeout: 60
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-      RedrivePolicy:
-        deadLetterTargetArn: !GetAtt OrderStatusDLQ.Arn
-        maxReceiveCount: !Ref MaxReceiveCount
-
-  OrderDeliveredToOrderStatusRule:
-    Type: AWS::Events::Rule
-    Properties:
-      Description: OrderDelivered -> orders part updates the order status
-      EventBusName: !Ref EventBus
-      EventPattern:
-        source: [!Sub "${ProjectName}.deliveries"]
-        detail-type: [OrderDelivered]
-      Targets:
-        - Id: order-status
-          Arn: !GetAtt OrderStatusQueue.Arn
-          RetryPolicy:
-            MaximumRetryAttempts: 185
-            MaximumEventAgeInSeconds: 86400
-
-  OrderStatusQueuePolicy:
-    Type: AWS::SQS::QueuePolicy
-    Properties:
-      Queues: [!Ref OrderStatusQueue]
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: events.amazonaws.com }
-            Action: sqs:SendMessage
-            Resource: !GetAtt OrderStatusQueue.Arn
-            Condition:
-              ArnEquals: { aws:SourceArn: !GetAtt OrderDeliveredToOrderStatusRule.Arn }
-
-  MarkDeliveredFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-orders-mark-delivered
-      Description: OrderDelivered -> order shows as delivered
-      Handler: orders.mark_delivered.handler
-      Environment:
-        Variables:
-          ORDERS_TABLE: !Ref OrdersTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: dynamodb:UpdateItem
-              Resource: !GetAtt OrdersTable.Arn
-      Events:
-        Queue:
-          Type: SQS
-          Properties:
-            Queue: !GetAtt OrderStatusQueue.Arn
-            BatchSize: 10
-            FunctionResponseTypes: [ReportBatchItemFailures]
-
-  # ---------------------------------------------------------------- deliveries part
-  DeliveriesTable:
-    Type: AWS::DynamoDB::Table
-    Properties:
-      TableName: !Sub ${ProjectName}-${Stage}-deliveries
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - { AttributeName: orderId, AttributeType: S }
-        - { AttributeName: openFlag, AttributeType: S }
-        - { AttributeName: createdAt, AttributeType: S }
-      KeySchema:
-        - { AttributeName: orderId, KeyType: HASH }
-      GlobalSecondaryIndexes:
-        - IndexName: open-orders # sparse: only open deliveries carry openFlag
-          KeySchema:
-            - { AttributeName: openFlag, KeyType: HASH }
-            - { AttributeName: createdAt, KeyType: RANGE }
-          Projection:
-            ProjectionType: INCLUDE
-            NonKeyAttributes: [items, address, note] # no customer id: riders cannot see it
-      StreamSpecification:
-        StreamViewType: NEW_AND_OLD_IMAGES
-      PointInTimeRecoverySpecification:
-        PointInTimeRecoveryEnabled: true
-
-  DeliveryIntakeDLQ:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-delivery-intake-dlq
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  DeliveryIntakeQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-delivery-intake
-      VisibilityTimeout: 60
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-      RedrivePolicy:
-        deadLetterTargetArn: !GetAtt DeliveryIntakeDLQ.Arn
-        maxReceiveCount: !Ref MaxReceiveCount
-
-  OrderPlacedToDeliveryIntakeRule:
-    Type: AWS::Events::Rule
-    Properties:
-      Description: OrderPlaced -> deliveries part opens a delivery
-      EventBusName: !Ref EventBus
-      EventPattern:
-        source: [!Sub "${ProjectName}.orders"]
-        detail-type: [OrderPlaced]
-      Targets:
-        - Id: delivery-intake
-          Arn: !GetAtt DeliveryIntakeQueue.Arn
-          RetryPolicy:
-            MaximumRetryAttempts: 185
-            MaximumEventAgeInSeconds: 86400
-
-  DeliveryIntakeQueuePolicy:
-    Type: AWS::SQS::QueuePolicy
-    Properties:
-      Queues: [!Ref DeliveryIntakeQueue]
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: events.amazonaws.com }
-            Action: sqs:SendMessage
-            Resource: !GetAtt DeliveryIntakeQueue.Arn
-            Condition:
-              ArnEquals: { aws:SourceArn: !GetAtt OrderPlacedToDeliveryIntakeRule.Arn }
-
-  AcceptOrderFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-accept-order
-      Description: OrderPlaced -> open delivery visible to riders
-      Handler: deliveries.accept_order.handler
-      Environment:
-        Variables:
-          DELIVERIES_TABLE: !Ref DeliveriesTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: dynamodb:PutItem
-              Resource: !GetAtt DeliveriesTable.Arn
-      Events:
-        Queue:
-          Type: SQS
-          Properties:
-            Queue: !GetAtt DeliveryIntakeQueue.Arn
-            BatchSize: 10
-            FunctionResponseTypes: [ReportBatchItemFailures]
-
-  ListOpenDeliveriesFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-list-open
-      Description: GET /deliveries - riders see open orders
-      Handler: deliveries.list_open.handler
-      Environment:
-        Variables:
-          DELIVERIES_TABLE: !Ref DeliveriesTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: dynamodb:Query
-              Resource: !Sub ${DeliveriesTable.Arn}/index/open-orders
-      Events:
-        Api:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref HttpApi
-            Path: /deliveries
-            Method: GET
-
-  PhotoBucket:
-    Type: AWS::S3::Bucket
-    Properties:
-      BucketName: !Sub ${ProjectName}-${Stage}-delivery-photos-${AWS::AccountId}-${AWS::Region}
-      PublicAccessBlockConfiguration:
-        BlockPublicAcls: true
-        BlockPublicPolicy: true
-        IgnorePublicAcls: true
-        RestrictPublicBuckets: true
-      OwnershipControls:
-        Rules:
-          - ObjectOwnership: BucketOwnerEnforced
-      BucketEncryption:
-        ServerSideEncryptionConfiguration:
-          - ServerSideEncryptionByDefault:
-              SSEAlgorithm: AES256
-      NotificationConfiguration:
-        EventBridgeConfiguration:
-          EventBridgeEnabled: true
-      CorsConfiguration:
-        CorsRules:
-          - AllowedMethods: [POST]
-            AllowedOrigins: !If
-              - DeployFrontend
-              - - !Sub https://${GitHubBranch}.${AmplifyApp.DefaultDomain}
-                - !Ref LocalDevOrigin
-              - - !Ref LocalDevOrigin
-            AllowedHeaders: ["*"]
-            MaxAge: 3000
-      LifecycleConfiguration:
-        Rules:
-          - Id: abort-incomplete-uploads
-            Status: Enabled
-            AbortIncompleteMultipartUpload:
-              DaysAfterInitiation: 1
-
-  PhotoBucketPolicy:
-    Type: AWS::S3::BucketPolicy
-    Properties:
-      Bucket: !Ref PhotoBucket
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Sid: DenyInsecureTransport
-            Effect: Deny
-            Principal: "*"
-            Action: s3:*
-            Resource:
-              - !GetAtt PhotoBucket.Arn
-              - !Sub ${PhotoBucket.Arn}/*
-            Condition:
-              Bool: { aws:SecureTransport: "false" }
-
-  PhotoUploadUrlFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-photo-url
-      Description: POST /deliveries/{orderId}/photo - presigned upload straight to S3
-      Handler: deliveries.photo_upload.handler
-      Environment:
-        Variables:
-          DELIVERIES_TABLE: !Ref DeliveriesTable
-          PHOTO_BUCKET: !Ref PhotoBucket
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: dynamodb:GetItem
-              Resource: !GetAtt DeliveriesTable.Arn
-            - Effect: Allow
-              Action: s3:PutObject # the presigned POST is signed with this permission
-              Resource: !Sub ${PhotoBucket.Arn}/deliveries/*
-      Events:
-        Api:
-          Type: HttpApi
-          Properties:
-            ApiId: !Ref HttpApi
-            Path: /deliveries/{orderId}/photo
-            Method: POST
-
-  PhotoUploadedDLQ:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-photo-uploaded-dlq
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  PhotoUploadedQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-photo-uploaded
-      VisibilityTimeout: 60
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-      RedrivePolicy:
-        deadLetterTargetArn: !GetAtt PhotoUploadedDLQ.Arn
-        maxReceiveCount: !Ref MaxReceiveCount
-
-  PhotoUploadedRule:
-    Type: AWS::Events::Rule
-    Properties:
-      Description: S3 photo created (default bus) -> deliveries part completes the order
-      EventPattern:
-        source: [aws.s3]
-        detail-type: [Object Created]
-        detail:
-          bucket:
-            name: [!Ref PhotoBucket]
-          object:
-            key: [{ prefix: deliveries/ }]
-      Targets:
-        - Id: photo-uploaded
-          Arn: !GetAtt PhotoUploadedQueue.Arn
-          RetryPolicy:
-            MaximumRetryAttempts: 185
-            MaximumEventAgeInSeconds: 86400
-
-  PhotoUploadedQueuePolicy:
-    Type: AWS::SQS::QueuePolicy
-    Properties:
-      Queues: [!Ref PhotoUploadedQueue]
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: events.amazonaws.com }
-            Action: sqs:SendMessage
-            Resource: !GetAtt PhotoUploadedQueue.Arn
-            Condition:
-              ArnEquals: { aws:SourceArn: !GetAtt PhotoUploadedRule.Arn }
-
-  CompleteDeliveryFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-complete
-      Description: Photo stored -> delivery marked delivered
-      Handler: deliveries.complete_delivery.handler
-      Environment:
-        Variables:
-          DELIVERIES_TABLE: !Ref DeliveriesTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: [dynamodb:UpdateItem, dynamodb:GetItem]
-              Resource: !GetAtt DeliveriesTable.Arn
-      Events:
-        Queue:
-          Type: SQS
-          Properties:
-            Queue: !GetAtt PhotoUploadedQueue.Arn
-            BatchSize: 10
-            FunctionResponseTypes: [ReportBatchItemFailures]
-
-  DeliveriesOutboxMapperFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-outbox-mapper
-      Description: Pipe enrichment - delivered row to OrderDelivered detail
-      Handler: deliveries.outbox_mapper.handler
-
-  DeliveriesOutboxDLQ:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-deliveries-outbox-dlq
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  DeliveriesOutboxPipeRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: pipes.amazonaws.com }
-            Action: sts:AssumeRole
-            Condition:
-              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
-      Policies:
-        - PolicyName: outbox
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator]
-                Resource: !GetAtt DeliveriesTable.StreamArn
-              - Effect: Allow
-                Action: dynamodb:ListStreams
-                Resource: "*"
-              - Effect: Allow
-                Action: lambda:InvokeFunction
-                Resource: !GetAtt DeliveriesOutboxMapperFunction.Arn
-              - Effect: Allow
-                Action: events:PutEvents
-                Resource: !GetAtt EventBus.Arn
-              - Effect: Allow
-                Action: sqs:SendMessage
-                Resource: !GetAtt DeliveriesOutboxDLQ.Arn
-
-  DeliveriesOutboxPipe:
-    Type: AWS::Pipes::Pipe
-    Properties:
-      Name: !Sub ${ProjectName}-${Stage}-deliveries-outbox
-      Description: Announces OPEN -> DELIVERED changes as OrderDelivered
-      RoleArn: !GetAtt DeliveriesOutboxPipeRole.Arn
-      Source: !GetAtt DeliveriesTable.StreamArn
-      SourceParameters:
-        DynamoDBStreamParameters:
-          StartingPosition: TRIM_HORIZON
-          BatchSize: 1
-          MaximumRetryAttempts: 100
-          MaximumRecordAgeInSeconds: -1
-          DeadLetterConfig:
-            Arn: !GetAtt DeliveriesOutboxDLQ.Arn
-        FilterCriteria:
-          Filters:
-            - Pattern: '{"eventName":["MODIFY"],"dynamodb":{"OldImage":{"status":{"S":["OPEN"]}},"NewImage":{"status":{"S":["DELIVERED"]}}}}'
-      Enrichment: !GetAtt DeliveriesOutboxMapperFunction.Arn
-      Target: !GetAtt EventBus.Arn
-      TargetParameters:
-        EventBridgeEventBusParameters:
-          Source: !Sub ${ProjectName}.deliveries
-          DetailType: OrderDelivered
-
-  # ---------------------------------------------------------------- rider alerts part
-  RiderAlertsTopic:
-    Type: AWS::SNS::Topic
-    Properties:
-      TopicName: !Sub ${ProjectName}-${Stage}-rider-alerts
-      DisplayName: Onward
-
-  RiderNotificationsTable:
-    Type: AWS::DynamoDB::Table
-    Properties:
-      TableName: !Sub ${ProjectName}-${Stage}-rider-notifications
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - { AttributeName: id, AttributeType: S }
-      KeySchema:
-        - { AttributeName: id, KeyType: HASH }
-      TimeToLiveSpecification:
-        AttributeName: expiresAt
-        Enabled: true
-
-  RiderAlertsDLQ:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-rider-alerts-dlq
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  RiderAlertsQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-rider-alerts
-      VisibilityTimeout: 60
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-      RedrivePolicy:
-        deadLetterTargetArn: !GetAtt RiderAlertsDLQ.Arn
-        maxReceiveCount: !Ref MaxReceiveCount
-
-  OrderPlacedToRiderAlertsRule:
-    Type: AWS::Events::Rule
-    Properties:
-      Description: OrderPlaced -> email every rider
-      EventBusName: !Ref EventBus
-      EventPattern:
-        source: [!Sub "${ProjectName}.orders"]
-        detail-type: [OrderPlaced]
-      Targets:
-        - Id: rider-alerts
-          Arn: !GetAtt RiderAlertsQueue.Arn
-          RetryPolicy:
-            MaximumRetryAttempts: 185
-            MaximumEventAgeInSeconds: 86400
-
-  RiderAlertsQueuePolicy:
-    Type: AWS::SQS::QueuePolicy
-    Properties:
-      Queues: [!Ref RiderAlertsQueue]
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: events.amazonaws.com }
-            Action: sqs:SendMessage
-            Resource: !GetAtt RiderAlertsQueue.Arn
-            Condition:
-              ArnEquals: { aws:SourceArn: !GetAtt OrderPlacedToRiderAlertsRule.Arn }
-
-  NotifyRidersFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-notify-riders
-      Description: OrderPlaced -> one email to every rider, once
-      Handler: notifications.notify_riders.handler
-      Environment:
-        Variables:
-          RIDER_TOPIC_ARN: !Ref RiderAlertsTopic
-          NOTIFICATIONS_TABLE: !Ref RiderNotificationsTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: sns:Publish
-              Resource: !Ref RiderAlertsTopic
-            - Effect: Allow
-              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
-              Resource: !GetAtt RiderNotificationsTable.Arn
-      Events:
-        Queue:
-          Type: SQS
-          Properties:
-            Queue: !GetAtt RiderAlertsQueue.Arn
-            BatchSize: 10
-            FunctionResponseTypes: [ReportBatchItemFailures]
-
-  # ---------------------------------------------------------------- customer alerts part
-  SenderIdentity:
-    Type: AWS::SES::EmailIdentity
-    Condition: ManageSenderIdentity
-    Properties:
-      EmailIdentity: !Ref SenderEmail
-
-  CustomerNotificationsTable:
-    Type: AWS::DynamoDB::Table
-    Properties:
-      TableName: !Sub ${ProjectName}-${Stage}-customer-notifications
-      BillingMode: PAY_PER_REQUEST
-      AttributeDefinitions:
-        - { AttributeName: id, AttributeType: S }
-      KeySchema:
-        - { AttributeName: id, KeyType: HASH }
-      TimeToLiveSpecification:
-        AttributeName: expiresAt
-        Enabled: true
-
-  CustomerAlertsDLQ:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-customer-alerts-dlq
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-
-  CustomerAlertsQueue:
-    Type: AWS::SQS::Queue
-    Properties:
-      QueueName: !Sub ${ProjectName}-${Stage}-customer-alerts
-      VisibilityTimeout: 60
-      MessageRetentionPeriod: 1209600
-      SqsManagedSseEnabled: true
-      RedrivePolicy:
-        deadLetterTargetArn: !GetAtt CustomerAlertsDLQ.Arn
-        maxReceiveCount: !Ref MaxReceiveCount
-
-  OrderDeliveredToCustomerAlertsRule:
-    Type: AWS::Events::Rule
-    Properties:
-      Description: OrderDelivered -> email the customer who ordered
-      EventBusName: !Ref EventBus
-      EventPattern:
-        source: [!Sub "${ProjectName}.deliveries"]
-        detail-type: [OrderDelivered]
-      Targets:
-        - Id: customer-alerts
-          Arn: !GetAtt CustomerAlertsQueue.Arn
-          RetryPolicy:
-            MaximumRetryAttempts: 185
-            MaximumEventAgeInSeconds: 86400
-
-  CustomerAlertsQueuePolicy:
-    Type: AWS::SQS::QueuePolicy
-    Properties:
-      Queues: [!Ref CustomerAlertsQueue]
-      PolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: events.amazonaws.com }
-            Action: sqs:SendMessage
-            Resource: !GetAtt CustomerAlertsQueue.Arn
-            Condition:
-              ArnEquals: { aws:SourceArn: !GetAtt OrderDeliveredToCustomerAlertsRule.Arn }
-
-  NotifyCustomerFunction:
-    Type: AWS::Serverless::Function
-    Properties:
-      FunctionName: !Sub ${ProjectName}-${Stage}-notify-customer
-      Description: OrderDelivered -> one email to that customer only
-      Handler: notifications.notify_customer.handler
-      Environment:
-        Variables:
-          USER_POOL_ID: !Ref UserPool
-          SENDER_EMAIL: !Ref SenderEmail
-          NOTIFICATIONS_TABLE: !Ref CustomerNotificationsTable
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: cognito-idp:ListUsers
-              Resource: !GetAtt UserPool.Arn
-            - Effect: Allow
-              Action: ses:SendEmail
-              Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
-            - Effect: Allow
-              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
-              Resource: !GetAtt CustomerNotificationsTable.Arn
-      Events:
-        Queue:
-          Type: SQS
-          Properties:
-            Queue: !GetAtt CustomerAlertsQueue.Arn
-            BatchSize: 10
-            FunctionResponseTypes: [ReportBatchItemFailures]
+      Location: stacks/api.yaml
+      Parameters:
+        ProjectName: !Ref ProjectName
+        Stage: !Ref Stage
+        UserPoolId: !GetAtt Identity.Outputs.UserPoolId
+        UserPoolClientId: !GetAtt Identity.Outputs.UserPoolClientId
+        LocalDevOrigin: !Ref LocalDevOrigin
+        WebOrigin: !If [DeployFrontend, !Sub "https://${GitHubBranch}.${AmplifyApp.DefaultDomain}", ""]
+        PlaceOrderFunctionArn: !GetAtt Orders.Outputs.PlaceOrderFunctionArn
+        ListOrdersFunctionArn: !GetAtt Orders.Outputs.ListOrdersFunctionArn
+        ListOpenDeliveriesFunctionArn: !GetAtt Deliveries.Outputs.ListOpenDeliveriesFunctionArn
+        PhotoUploadUrlFunctionArn: !GetAtt Deliveries.Outputs.PhotoUploadUrlFunctionArn
 
   # ---------------------------------------------------------------- web frontend
+  # Here rather than nested: the API and photo bucket need its domain for CORS,
+  # and its branch needs the API URL, so it sits on both sides of the parts.
   AmplifyApp:
     Type: AWS::Amplify::App
     Condition: DeployFrontend
@@ -993,19 +185,19 @@ Resources:
       EnvironmentVariables:
         - { Name: APP_REGION, Value: !Ref AWS::Region }
         - { Name: APP_STAGE, Value: !Ref Stage }
-        - { Name: USER_POOL_ID, Value: !Ref UserPool }
-        - { Name: USER_POOL_CLIENT_ID, Value: !Ref UserPoolClient }
-        - { Name: API_URL, Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}" }
+        - { Name: USER_POOL_ID, Value: !GetAtt Identity.Outputs.UserPoolId }
+        - { Name: USER_POOL_CLIENT_ID, Value: !GetAtt Identity.Outputs.UserPoolClientId }
+        - { Name: API_URL, Value: !GetAtt Api.Outputs.ApiUrl }
 
 Outputs:
   Region:
     Value: !Ref AWS::Region
   ApiUrl:
-    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+    Value: !GetAtt Api.Outputs.ApiUrl
   UserPoolId:
-    Value: !Ref UserPool
+    Value: !GetAtt Identity.Outputs.UserPoolId
   UserPoolClientId:
-    Value: !Ref UserPoolClient
+    Value: !GetAtt Identity.Outputs.UserPoolClientId
   WebAppUrl:
     Condition: DeployFrontend
     Value: !Sub https://${GitHubBranch}.${AmplifyApp.DefaultDomain}
@@ -1013,26 +205,26 @@ Outputs:
     Condition: DeployFrontend
     Value: !GetAtt AmplifyApp.AppId
   PhotoBucketName:
-    Value: !Ref PhotoBucket
+    Value: !GetAtt Deliveries.Outputs.PhotoBucketName
   EventBusName:
-    Value: !Ref EventBus
+    Value: !GetAtt Events.Outputs.EventBusName
   RiderAlertsQueueUrl:
-    Value: !Ref RiderAlertsQueue
+    Value: !GetAtt RiderAlerts.Outputs.RiderAlertsQueueUrl
   RiderAlertsDLQUrl:
-    Value: !Ref RiderAlertsDLQ
+    Value: !GetAtt RiderAlerts.Outputs.RiderAlertsDLQUrl
   DeliveryIntakeQueueUrl:
-    Value: !Ref DeliveryIntakeQueue
+    Value: !GetAtt Deliveries.Outputs.DeliveryIntakeQueueUrl
   DeliveryIntakeDLQUrl:
-    Value: !Ref DeliveryIntakeDLQ
+    Value: !GetAtt Deliveries.Outputs.DeliveryIntakeDLQUrl
   PhotoUploadedQueueUrl:
-    Value: !Ref PhotoUploadedQueue
+    Value: !GetAtt Deliveries.Outputs.PhotoUploadedQueueUrl
   PhotoUploadedDLQUrl:
-    Value: !Ref PhotoUploadedDLQ
+    Value: !GetAtt Deliveries.Outputs.PhotoUploadedDLQUrl
   OrderStatusQueueUrl:
-    Value: !Ref OrderStatusQueue
+    Value: !GetAtt Orders.Outputs.OrderStatusQueueUrl
   OrderStatusDLQUrl:
-    Value: !Ref OrderStatusDLQ
+    Value: !GetAtt Orders.Outputs.OrderStatusDLQUrl
   CustomerAlertsQueueUrl:
-    Value: !Ref CustomerAlertsQueue
+    Value: !GetAtt CustomerAlerts.Outputs.CustomerAlertsQueueUrl
   CustomerAlertsDLQUrl:
-    Value: !Ref CustomerAlertsDLQ
+    Value: !GetAtt CustomerAlerts.Outputs.CustomerAlertsDLQUrl

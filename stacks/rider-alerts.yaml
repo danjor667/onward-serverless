@@ -1,0 +1,127 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Onward - rider alerts part. OrderPlaced -> one email to every rider, once.
+
+Parameters:
+  ProjectName:
+    Type: String
+  Stage:
+    Type: String
+  MaxReceiveCount:
+    Type: Number
+  EventBusName:
+    Type: String
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    CodeUri: ../src/
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+
+Resources:
+  RiderAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${ProjectName}-${Stage}-rider-alerts
+      DisplayName: Onward
+
+  RiderNotificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${ProjectName}-${Stage}-rider-notifications
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  RiderAlertsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-rider-alerts-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  RiderAlertsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-rider-alerts
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt RiderAlertsDLQ.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  OrderPlacedToRiderAlertsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: OrderPlaced -> email every rider
+      EventBusName: !Ref EventBusName
+      EventPattern:
+        source: [!Sub "${ProjectName}.orders"]
+        detail-type: [OrderPlaced]
+      Targets:
+        - Id: rider-alerts
+          Arn: !GetAtt RiderAlertsQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+
+  RiderAlertsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref RiderAlertsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt RiderAlertsQueue.Arn
+            Condition:
+              ArnEquals: { aws:SourceArn: !GetAtt OrderPlacedToRiderAlertsRule.Arn }
+
+  NotifyRidersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-notify-riders
+      Description: OrderPlaced -> one email to every rider, once
+      Handler: notifications.notify_riders.handler
+      Environment:
+        Variables:
+          RIDER_TOPIC_ARN: !Ref RiderAlertsTopic
+          NOTIFICATIONS_TABLE: !Ref RiderNotificationsTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref RiderAlertsTopic
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+              Resource: !GetAtt RiderNotificationsTable.Arn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt RiderAlertsQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+Outputs:
+  RiderAlertsTopicArn:
+    Value: !Ref RiderAlertsTopic
+  RiderAlertsQueueUrl:
+    Value: !Ref RiderAlertsQueue
+  RiderAlertsDLQUrl:
+    Value: !Ref RiderAlertsDLQ

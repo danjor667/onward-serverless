@@ -1,7 +1,7 @@
 # Onward Logistics: order to doorstep, serverless
 
 An event-driven ordering and delivery system on AWS, built with AWS SAM. The app and
-the infrastructure live in this one repository: `template.yaml` defines everything,
+the infrastructure live in this one repository: `template.yaml` and its nested stacks in `stacks/` define everything,
 including the Amplify-hosted frontend.
 
 ## How it fits together
@@ -50,7 +50,14 @@ including the Amplify-hosted frontend.
 ## Repository layout
 
 ```
-template.yaml              all infrastructure (SAM), including Amplify
+template.yaml              root stack: parameters, the parts wired together, Amplify, outputs
+stacks/events.yaml         shared EventBridge bus and archive
+stacks/identity.yaml       Cognito user pool, groups, sign-up trigger, rider seeding
+stacks/orders.yaml         orders table and functions, OrderPlaced outbox, order-status consumer
+stacks/deliveries.yaml     deliveries table, photo bucket, functions, OrderDelivered outbox
+stacks/rider-alerts.yaml   SNS topic, queue + DLQ, rider notifier
+stacks/customer-alerts.yaml  SES sender, queue + DLQ, customer notifier
+stacks/api.yaml            HTTP API: JWT authorizer, routes to the order and delivery functions
 samconfig.toml             test (eu-west-1) and prod (eu-central-1) environments
 .github/workflows/         SAM pipeline (GitHub Actions + OIDC, no stored AWS keys)
 src/common/                shared helpers: role checks, SQS batches, idempotency
@@ -58,7 +65,7 @@ src/identity/              post-confirmation trigger, rider seeding custom resou
 src/orders/                place/list orders, outbox mapper, mark delivered
 src/deliveries/            accept order, list open, photo URL, complete, outbox mapper
 src/notifications/         rider alerts (SNS), customer alerts (SES)
-frontend/public/           minimal static web app (no build step)
+frontend/public/           static web app, no build step (waybill UI)
 scripts/demo.sh            live-review helper: break, repair, poison, DLQ, redrive
 tests/unit/                pytest suite
 docs/cost.md               idle cost and cost per 1,000 orders
@@ -80,15 +87,13 @@ docs/cost.md               idle cost and cost per 1,000 orders
      --secret-string "{\"token\":\"$GH_TOKEN\"}"
    unset GH_TOKEN
    ```
-2. **Build and deploy** with your real addresses (at least two riders):
+2. **Build and deploy** with your real addresses (at least two riders). The script builds,
+   takes the GitHub URL from `origin`, and reuses the sender if it is already an SES identity:
    ```bash
-   sam build
-   sam deploy --config-env test --parameter-overrides \
-     ProjectName=onward Stage=test GitHubBranch=main \
-     RiderEmails=rider.one@example.com,rider.two@example.com \
-     SenderEmail=you@example.com \
-     GitHubRepositoryUrl=https://github.com/<you>/<repo>
+   scripts/deploy.sh test rider.one@example.com,rider.two@example.com you@example.com
    ```
+   It runs `sam deploy --config-env test` with those parameters. Without the script, pass
+   `--parameter-overrides` yourself; `samconfig.toml` only holds placeholder addresses.
 3. **Confirm the emails AWS sends you:**
    - Sender: the SES verification link for `SenderEmail`.
    - Each rider: an Onward invitation with a temporary password (Cognito), and an
@@ -183,6 +188,7 @@ the second safety net: past events can be replayed.
 pip install -r requirements-dev.txt
 pytest -q
 sam validate --lint
+for f in stacks/*.yaml; do sam validate --lint -t "$f"; done
 ```
 
 ## Before you submit

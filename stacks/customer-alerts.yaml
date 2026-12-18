@@ -1,0 +1,144 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Onward - customer alerts part. OrderDelivered -> one email to that customer only.
+
+Parameters:
+  ProjectName:
+    Type: String
+  Stage:
+    Type: String
+  MaxReceiveCount:
+    Type: Number
+  EventBusName:
+    Type: String
+  UserPoolId:
+    Type: String
+  UserPoolArn:
+    Type: String
+  SenderEmail:
+    Type: String
+  CreateSenderIdentity:
+    Type: String
+    AllowedValues: ["true", "false"]
+
+Conditions:
+  ManageSenderIdentity: !Equals [!Ref CreateSenderIdentity, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    CodeUri: ../src/
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+
+Resources:
+  SenderIdentity:
+    Type: AWS::SES::EmailIdentity
+    Condition: ManageSenderIdentity
+    # Kept when the stack goes: a verified sender should not need verifying again.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EmailIdentity: !Ref SenderEmail
+
+  CustomerNotificationsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${ProjectName}-${Stage}-customer-notifications
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: id, KeyType: HASH }
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  CustomerAlertsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-customer-alerts-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  CustomerAlertsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-customer-alerts
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt CustomerAlertsDLQ.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  OrderDeliveredToCustomerAlertsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: OrderDelivered -> email the customer who ordered
+      EventBusName: !Ref EventBusName
+      EventPattern:
+        source: [!Sub "${ProjectName}.deliveries"]
+        detail-type: [OrderDelivered]
+      Targets:
+        - Id: customer-alerts
+          Arn: !GetAtt CustomerAlertsQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+
+  CustomerAlertsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref CustomerAlertsQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt CustomerAlertsQueue.Arn
+            Condition:
+              ArnEquals: { aws:SourceArn: !GetAtt OrderDeliveredToCustomerAlertsRule.Arn }
+
+  NotifyCustomerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-notify-customer
+      Description: OrderDelivered -> one email to that customer only
+      Handler: notifications.notify_customer.handler
+      Environment:
+        Variables:
+          USER_POOL_ID: !Ref UserPoolId
+          SENDER_EMAIL: !Ref SenderEmail
+          NOTIFICATIONS_TABLE: !Ref CustomerNotificationsTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: cognito-idp:ListUsers
+              Resource: !Ref UserPoolArn
+            - Effect: Allow
+              Action: ses:SendEmail
+              Resource: !Sub arn:${AWS::Partition}:ses:${AWS::Region}:${AWS::AccountId}:identity/*
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+              Resource: !GetAtt CustomerNotificationsTable.Arn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt CustomerAlertsQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+Outputs:
+  CustomerAlertsQueueUrl:
+    Value: !Ref CustomerAlertsQueue
+  CustomerAlertsDLQUrl:
+    Value: !Ref CustomerAlertsDLQ

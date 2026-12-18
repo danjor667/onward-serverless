@@ -52,6 +52,8 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: pytest -q
       - run: sam validate --lint --template ${SAM_TEMPLATE} --region eu-west-1
+      - run: for f in stacks/*.yaml; do sam validate --lint --template "$f" --region eu-west-1; done
+      - run: cfn-lint --regions eu-west-1 eu-central-1 -- ${SAM_TEMPLATE} stacks/*.yaml
 
   build-and-package:
     if: github.event_name != 'pull_request'
@@ -116,7 +118,7 @@ jobs:
       - run: |
           sam deploy --stack-name ${TESTING_STACK_NAME} \
             --template packaged-testing.yaml \
-            --capabilities CAPABILITY_IAM \
+            --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
             --region ${TESTING_REGION} \
             --s3-bucket ${TESTING_ARTIFACTS_BUCKET} \
             --no-fail-on-empty-changeset \
@@ -151,7 +153,7 @@ jobs:
       - run: |
           sam deploy --stack-name ${PROD_STACK_NAME} \
             --template packaged-prod.yaml \
-            --capabilities CAPABILITY_IAM \
+            --capabilities CAPABILITY_IAM CAPABILITY_AUTO_EXPAND \
             --region ${PROD_REGION} \
             --s3-bucket ${PROD_ARTIFACTS_BUCKET} \
             --no-fail-on-empty-changeset \

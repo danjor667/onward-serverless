@@ -1,0 +1,230 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Onward - orders part. Customers place and list orders; every saved order is announced
+  as OrderPlaced through a transactional outbox (table stream -> Pipe -> bus), and
+  OrderDelivered marks it delivered. API routes live in api.yaml.
+
+Parameters:
+  ProjectName:
+    Type: String
+  Stage:
+    Type: String
+  MaxReceiveCount:
+    Type: Number
+  EventBusName:
+    Type: String
+  EventBusArn:
+    Type: String
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    CodeUri: ../src/
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+
+Resources:
+  OrdersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${ProjectName}-${Stage}-orders
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: customerId, AttributeType: S }
+        - { AttributeName: orderId, AttributeType: S }
+      KeySchema:
+        - { AttributeName: customerId, KeyType: HASH }
+        - { AttributeName: orderId, KeyType: RANGE }
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  PlaceOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-orders-place
+      Description: POST /orders - customers place an order
+      Handler: orders.place_order.handler
+      Environment:
+        Variables:
+          ORDERS_TABLE: !Ref OrdersTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt OrdersTable.Arn
+
+  ListOrdersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-orders-list
+      Description: GET /orders - a customer's own orders
+      Handler: orders.list_orders.handler
+      Environment:
+        Variables:
+          ORDERS_TABLE: !Ref OrdersTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !GetAtt OrdersTable.Arn
+
+  # ---------------------------------------------------------------- outbox: OrderPlaced
+  OrdersOutboxMapperFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-orders-outbox-mapper
+      Description: Pipe enrichment - new order row to OrderPlaced detail
+      Handler: orders.outbox_mapper.handler
+
+  OrdersOutboxDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-orders-outbox-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  OrdersOutboxPipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pipes.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: outbox
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator]
+                Resource: !GetAtt OrdersTable.StreamArn
+              - Effect: Allow
+                Action: dynamodb:ListStreams
+                Resource: "*"
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt OrdersOutboxMapperFunction.Arn
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Ref EventBusArn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt OrdersOutboxDLQ.Arn
+
+  OrdersOutboxPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub ${ProjectName}-${Stage}-orders-outbox
+      Description: Announces every saved order as OrderPlaced (transactional outbox via the table stream)
+      RoleArn: !GetAtt OrdersOutboxPipeRole.Arn
+      Source: !GetAtt OrdersTable.StreamArn
+      SourceParameters:
+        DynamoDBStreamParameters:
+          StartingPosition: TRIM_HORIZON
+          BatchSize: 1
+          MaximumRetryAttempts: 100
+          MaximumRecordAgeInSeconds: -1
+          DeadLetterConfig:
+            Arn: !GetAtt OrdersOutboxDLQ.Arn
+        FilterCriteria:
+          Filters:
+            - Pattern: '{"eventName":["INSERT"]}'
+      Enrichment: !GetAtt OrdersOutboxMapperFunction.Arn
+      Target: !Ref EventBusArn
+      TargetParameters:
+        EventBridgeEventBusParameters:
+          Source: !Sub ${ProjectName}.orders
+          DetailType: OrderPlaced
+
+  # ---------------------------------------------------------------- consumer: OrderDelivered
+  OrderStatusDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-order-status-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  OrderStatusQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-order-status
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt OrderStatusDLQ.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  OrderDeliveredToOrderStatusRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: OrderDelivered -> orders part updates the order status
+      EventBusName: !Ref EventBusName
+      EventPattern:
+        source: [!Sub "${ProjectName}.deliveries"]
+        detail-type: [OrderDelivered]
+      Targets:
+        - Id: order-status
+          Arn: !GetAtt OrderStatusQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+
+  OrderStatusQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref OrderStatusQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt OrderStatusQueue.Arn
+            Condition:
+              ArnEquals: { aws:SourceArn: !GetAtt OrderDeliveredToOrderStatusRule.Arn }
+
+  MarkDeliveredFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-orders-mark-delivered
+      Description: OrderDelivered -> order shows as delivered
+      Handler: orders.mark_delivered.handler
+      Environment:
+        Variables:
+          ORDERS_TABLE: !Ref OrdersTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:UpdateItem
+              Resource: !GetAtt OrdersTable.Arn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt OrderStatusQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+Outputs:
+  PlaceOrderFunctionArn:
+    Value: !GetAtt PlaceOrderFunction.Arn
+  ListOrdersFunctionArn:
+    Value: !GetAtt ListOrdersFunction.Arn
+  OrderStatusQueueUrl:
+    Value: !Ref OrderStatusQueue
+  OrderStatusDLQUrl:
+    Value: !Ref OrderStatusDLQ

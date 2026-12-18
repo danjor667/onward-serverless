@@ -1,0 +1,28 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Onward - shared event bus. Parts announce facts here; nobody calls another part directly.
+
+Parameters:
+  ProjectName:
+    Type: String
+  Stage:
+    Type: String
+
+Resources:
+  EventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub ${ProjectName}-${Stage}-events
+
+  EventArchive:
+    Type: AWS::Events::Archive
+    Properties:
+      ArchiveName: !Sub ${ProjectName}-${Stage}-events
+      Description: Every business event, kept 14 days so it can be replayed.
+      SourceArn: !GetAtt EventBus.Arn
+      RetentionDays: 14
+
+Outputs:
+  EventBusName:
+    Value: !Ref EventBus
+  EventBusArn:
+    Value: !GetAtt EventBus.Arn

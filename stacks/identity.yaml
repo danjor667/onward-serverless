@@ -1,0 +1,145 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Onward - identity. Customers sign up themselves; riders are created by Onward only.
+
+Parameters:
+  ProjectName:
+    Type: String
+  Stage:
+    Type: String
+  RiderEmails:
+    Type: CommaDelimitedList
+    Description: Riders to seed. No passwords - Cognito emails a temporary one.
+  RiderTopicArn:
+    Type: String
+    Description: Rider alerts topic; every seeded rider is subscribed to it.
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    CodeUri: ../src/
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+
+Resources:
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${ProjectName}-${Stage}-users
+      UsernameAttributes: [email]
+      AutoVerifiedAttributes: [email]
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false # customers sign up; riders are only ever added by admins
+        InviteMessageTemplate:
+          EmailSubject: Your Onward rider account
+          EmailMessage: >-
+            Welcome to Onward Logistics. Sign in to the Onward app with {username}
+            and the temporary password {####}. You will choose your own password at first sign-in.
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          TemporaryPasswordValidityDays: 7
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${ProjectName}-${Stage}-web
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_PASSWORD_AUTH, ALLOW_USER_SRP_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+      PreventUserExistenceErrors: ENABLED
+      ReadAttributes: [email, email_verified]
+      WriteAttributes: [email]
+      IdTokenValidity: 60
+      AccessTokenValidity: 60
+      RefreshTokenValidity: 1
+      TokenValidityUnits:
+        IdToken: minutes
+        AccessToken: minutes
+        RefreshToken: days
+
+  CustomersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: customers
+      Description: Self-registered customers
+      UserPoolId: !Ref UserPool
+
+  RidersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: riders
+      Description: Riders created by Onward. Nobody can join this group by signing up.
+      UserPoolId: !Ref UserPool
+
+  PostConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-identity-post-confirmation
+      Description: Puts every self sign-up in the customers group
+      Handler: identity.post_confirmation.handler
+      Environment:
+        Variables:
+          CUSTOMERS_GROUP: customers
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: cognito-idp:AdminAddUserToGroup
+              # Wildcard avoids a circular reference (the pool references this function).
+              Resource: !Sub arn:${AWS::Partition}:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*
+            - Effect: Allow
+              Action: ses:VerifyEmailIdentity
+              Resource: "*"
+      Events:
+        Confirmed:
+          Type: Cognito
+          Properties:
+            UserPool: !Ref UserPool
+            Trigger: PostConfirmation
+
+  SeedRidersFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-identity-seed-riders
+      Description: Custom resource that creates rider accounts and alert subscriptions
+      Handler: identity.seed_riders.handler
+      Timeout: 120
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [cognito-idp:AdminCreateUser, cognito-idp:AdminAddUserToGroup]
+              Resource: !GetAtt UserPool.Arn
+            - Effect: Allow
+              Action: [sns:Subscribe, sns:ListSubscriptionsByTopic]
+              Resource: !Ref RiderTopicArn
+
+  SeedRiders:
+    Type: Custom::SeedRiders
+    Properties:
+      ServiceToken: !GetAtt SeedRidersFunction.Arn
+      UserPoolId: !Ref UserPool
+      RidersGroup: !Ref RidersGroup
+      RiderTopicArn: !Ref RiderTopicArn
+      RiderEmails: !Ref RiderEmails
+
+Outputs:
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolArn:
+    Value: !GetAtt UserPool.Arn
+  UserPoolClientId:
+    Value: !Ref UserPoolClient

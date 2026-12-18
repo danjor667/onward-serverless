@@ -1,0 +1,384 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Onward - deliveries part. OrderPlaced opens a delivery riders can see; a rider uploads a
+  doorstep photo straight to S3; the stored photo completes the delivery, announced as
+  OrderDelivered through a transactional outbox. API routes live in api.yaml.
+
+Parameters:
+  ProjectName:
+    Type: String
+  Stage:
+    Type: String
+  MaxReceiveCount:
+    Type: Number
+  EventBusName:
+    Type: String
+  EventBusArn:
+    Type: String
+  LocalDevOrigin:
+    Type: String
+  WebOrigin:
+    Type: String
+    Default: ""
+    Description: Hosted frontend origin allowed to upload photos. Empty when there is none.
+
+Conditions:
+  HasWebOrigin: !Not [!Equals [!Ref WebOrigin, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 10
+    CodeUri: ../src/
+    LoggingConfig:
+      LogFormat: JSON
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+
+Resources:
+  DeliveriesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${ProjectName}-${Stage}-deliveries
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: orderId, AttributeType: S }
+        - { AttributeName: openFlag, AttributeType: S }
+        - { AttributeName: createdAt, AttributeType: S }
+      KeySchema:
+        - { AttributeName: orderId, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: open-orders # sparse: only open deliveries carry openFlag
+          KeySchema:
+            - { AttributeName: openFlag, KeyType: HASH }
+            - { AttributeName: createdAt, KeyType: RANGE }
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes: [items, address, note] # no customer id: riders cannot see it
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  # ---------------------------------------------------------------- consumer: OrderPlaced
+  DeliveryIntakeDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-delivery-intake-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  DeliveryIntakeQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-delivery-intake
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeliveryIntakeDLQ.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  OrderPlacedToDeliveryIntakeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: OrderPlaced -> deliveries part opens a delivery
+      EventBusName: !Ref EventBusName
+      EventPattern:
+        source: [!Sub "${ProjectName}.orders"]
+        detail-type: [OrderPlaced]
+      Targets:
+        - Id: delivery-intake
+          Arn: !GetAtt DeliveryIntakeQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+
+  DeliveryIntakeQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref DeliveryIntakeQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt DeliveryIntakeQueue.Arn
+            Condition:
+              ArnEquals: { aws:SourceArn: !GetAtt OrderPlacedToDeliveryIntakeRule.Arn }
+
+  AcceptOrderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-accept-order
+      Description: OrderPlaced -> open delivery visible to riders
+      Handler: deliveries.accept_order.handler
+      Environment:
+        Variables:
+          DELIVERIES_TABLE: !Ref DeliveriesTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:PutItem
+              Resource: !GetAtt DeliveriesTable.Arn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DeliveryIntakeQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  ListOpenDeliveriesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-list-open
+      Description: GET /deliveries - riders see open orders
+      Handler: deliveries.list_open.handler
+      Environment:
+        Variables:
+          DELIVERIES_TABLE: !Ref DeliveriesTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:Query
+              Resource: !Sub ${DeliveriesTable.Arn}/index/open-orders
+
+  # ---------------------------------------------------------------- proof-of-delivery photos
+  PhotoBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub ${ProjectName}-${Stage}-delivery-photos-${AWS::AccountId}-${AWS::Region}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedMethods: [POST]
+            AllowedOrigins: !If
+              - HasWebOrigin
+              - [!Ref WebOrigin, !Ref LocalDevOrigin]
+              - [!Ref LocalDevOrigin]
+            AllowedHeaders: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  PhotoBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PhotoBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt PhotoBucket.Arn
+              - !Sub ${PhotoBucket.Arn}/*
+            Condition:
+              Bool: { aws:SecureTransport: "false" }
+
+  PhotoUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-photo-url
+      Description: POST /deliveries/{orderId}/photo - presigned upload straight to S3
+      Handler: deliveries.photo_upload.handler
+      Environment:
+        Variables:
+          DELIVERIES_TABLE: !Ref DeliveriesTable
+          PHOTO_BUCKET: !Ref PhotoBucket
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: dynamodb:GetItem
+              Resource: !GetAtt DeliveriesTable.Arn
+            - Effect: Allow
+              Action: s3:PutObject # the presigned POST is signed with this permission
+              Resource: !Sub ${PhotoBucket.Arn}/deliveries/*
+
+  # ---------------------------------------------------------------- consumer: photo stored
+  PhotoUploadedDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-photo-uploaded-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  PhotoUploadedQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-photo-uploaded
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PhotoUploadedDLQ.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  PhotoUploadedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: S3 photo created (default bus) -> deliveries part completes the order
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket:
+            name: [!Ref PhotoBucket]
+          object:
+            key: [{ prefix: deliveries/ }]
+      Targets:
+        - Id: photo-uploaded
+          Arn: !GetAtt PhotoUploadedQueue.Arn
+          RetryPolicy:
+            MaximumRetryAttempts: 185
+            MaximumEventAgeInSeconds: 86400
+
+  PhotoUploadedQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref PhotoUploadedQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt PhotoUploadedQueue.Arn
+            Condition:
+              ArnEquals: { aws:SourceArn: !GetAtt PhotoUploadedRule.Arn }
+
+  CompleteDeliveryFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-complete
+      Description: Photo stored -> delivery marked delivered
+      Handler: deliveries.complete_delivery.handler
+      Environment:
+        Variables:
+          DELIVERIES_TABLE: !Ref DeliveriesTable
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:GetItem]
+              Resource: !GetAtt DeliveriesTable.Arn
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PhotoUploadedQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  # ---------------------------------------------------------------- outbox: OrderDelivered
+  DeliveriesOutboxMapperFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${ProjectName}-${Stage}-deliveries-outbox-mapper
+      Description: Pipe enrichment - delivered row to OrderDelivered detail
+      Handler: deliveries.outbox_mapper.handler
+
+  DeliveriesOutboxDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub ${ProjectName}-${Stage}-deliveries-outbox-dlq
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  DeliveriesOutboxPipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: pipes.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: outbox
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:DescribeStream, dynamodb:GetRecords, dynamodb:GetShardIterator]
+                Resource: !GetAtt DeliveriesTable.StreamArn
+              - Effect: Allow
+                Action: dynamodb:ListStreams
+                Resource: "*"
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt DeliveriesOutboxMapperFunction.Arn
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !Ref EventBusArn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DeliveriesOutboxDLQ.Arn
+
+  DeliveriesOutboxPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub ${ProjectName}-${Stage}-deliveries-outbox
+      Description: Announces OPEN -> DELIVERED changes as OrderDelivered
+      RoleArn: !GetAtt DeliveriesOutboxPipeRole.Arn
+      Source: !GetAtt DeliveriesTable.StreamArn
+      SourceParameters:
+        DynamoDBStreamParameters:
+          StartingPosition: TRIM_HORIZON
+          BatchSize: 1
+          MaximumRetryAttempts: 100
+          MaximumRecordAgeInSeconds: -1
+          DeadLetterConfig:
+            Arn: !GetAtt DeliveriesOutboxDLQ.Arn
+        FilterCriteria:
+          Filters:
+            - Pattern: '{"eventName":["MODIFY"],"dynamodb":{"OldImage":{"status":{"S":["OPEN"]}},"NewImage":{"status":{"S":["DELIVERED"]}}}}'
+      Enrichment: !GetAtt DeliveriesOutboxMapperFunction.Arn
+      Target: !Ref EventBusArn
+      TargetParameters:
+        EventBridgeEventBusParameters:
+          Source: !Sub ${ProjectName}.deliveries
+          DetailType: OrderDelivered
+
+Outputs:
+  ListOpenDeliveriesFunctionArn:
+    Value: !GetAtt ListOpenDeliveriesFunction.Arn
+  PhotoUploadUrlFunctionArn:
+    Value: !GetAtt PhotoUploadUrlFunction.Arn
+  PhotoBucketName:
+    Value: !Ref PhotoBucket
+  DeliveryIntakeQueueUrl:
+    Value: !Ref DeliveryIntakeQueue
+  DeliveryIntakeDLQUrl:
+    Value: !Ref DeliveryIntakeDLQ
+  PhotoUploadedQueueUrl:
+    Value: !Ref PhotoUploadedQueue
+  PhotoUploadedDLQUrl:
+    Value: !Ref PhotoUploadedDLQ
