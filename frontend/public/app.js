@@ -395,7 +395,8 @@
     };
     $("#open-sheet").onclick = () => sheet(true);
     $("#close").onclick = $("#scrim").onclick = () => sheet(false);
-    document.onkeydown = (e) => e.key === "Escape" && sheet(false);
+    // A block body on purpose: an on-handler that returns false cancels the keystroke.
+    document.onkeydown = (e) => { if (e.key === "Escape") sheet(false); };
 
     const f = $("#order");
     f.onsubmit = async (e) => {
