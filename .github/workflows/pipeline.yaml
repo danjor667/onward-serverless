@@ -27,6 +27,7 @@ env:
   SAM_TEMPLATE: template.yaml
   PYTHON_VERSION: "3.14"
   PROJECT_NAME: onward
+  OWNER: Jordan Steve
   TESTING_STACK_NAME: onward-test
   TESTING_REGION: ${{ vars.TESTING_REGION }}
   TESTING_PIPELINE_EXECUTION_ROLE: ${{ vars.TESTING_PIPELINE_EXECUTION_ROLE }}
@@ -124,7 +125,7 @@ jobs:
             --no-fail-on-empty-changeset \
             --no-confirm-changeset \
             --role-arn ${TESTING_CLOUDFORMATION_EXECUTION_ROLE} \
-            --tags Project=${PROJECT_NAME} Environment=test Application=order-delivery ManagedBy=sam \
+            --tags Project=${PROJECT_NAME} Owner="${OWNER}" Environment=test Application=order-delivery ManagedBy=sam \
             --parameter-overrides \
               ProjectName=${PROJECT_NAME} Stage=test GitHubBranch=main \
               "RiderEmails=${{ vars.RIDER_EMAILS }}" \
@@ -159,7 +160,7 @@ jobs:
             --no-fail-on-empty-changeset \
             --no-confirm-changeset \
             --role-arn ${PROD_CLOUDFORMATION_EXECUTION_ROLE} \
-            --tags Project=${PROJECT_NAME} Environment=prod Application=order-delivery ManagedBy=sam \
+            --tags Project=${PROJECT_NAME} Owner="${OWNER}" Environment=prod Application=order-delivery ManagedBy=sam \
             --parameter-overrides \
               ProjectName=${PROJECT_NAME} Stage=prod GitHubBranch=main \
               "RiderEmails=${{ vars.RIDER_EMAILS }}" \

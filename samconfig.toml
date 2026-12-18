@@ -31,7 +31,7 @@ capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
 confirm_changeset = true
 fail_on_empty_changeset = false
 parameter_overrides = "ProjectName=onward Stage=test GitHubBranch=main RiderEmails=rider1@example.com,rider2@example.com SenderEmail=noreply@example.com"
-tags = "Project=onward Environment=test Application=order-delivery ManagedBy=sam"
+tags = "Project=onward Owner=\"Jordan Steve\" Environment=test Application=order-delivery ManagedBy=sam"
 
 [test.sync.parameters]
 stack_name = "onward-test"
@@ -48,4 +48,4 @@ capabilities = "CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
 confirm_changeset = true
 fail_on_empty_changeset = false
 parameter_overrides = "ProjectName=onward Stage=prod GitHubBranch=main RiderEmails=rider1@example.com,rider2@example.com SenderEmail=noreply@example.com"
-tags = "Project=onward Environment=prod Application=order-delivery ManagedBy=sam"
+tags = "Project=onward Owner=\"Jordan Steve\" Environment=prod Application=order-delivery ManagedBy=sam"

@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Discovery Report: From Order to Doorstep Without Dropping a Parcel</title>
+<style>
+  @page { size: A4; margin: 14mm 13mm 14mm 13mm; }
+  * { box-sizing: border-box; }
+  body { font: 9pt/1.38 -apple-system, "Helvetica Neue", Arial, sans-serif; color: #1d1d1f; margin: 0; }
+  h1 { font-size: 15pt; margin: 0 0 4px; letter-spacing: -0.01em; }
+  h2 { font-size: 11.5pt; margin: 14px 0 4px; padding-bottom: 2px; border-bottom: 1.5px solid #1d1d1f; }
+  h3 { font-size: 9.5pt; margin: 10px 0 3px; }
+  p { margin: 0 0 5px; }
+  h2, h3 { break-after: avoid; page-break-after: avoid; }
+  .meta { font-size: 8.5pt; color: #444; margin-bottom: 8px; }
+  .meta b { color: #1d1d1f; }
+  table { width: 100%; border-collapse: collapse; margin: 3px 0 6px; font-size: 8pt; line-height: 1.32; }
+  th { text-align: left; background: #f1f0ee; font-weight: 600; }
+  th, td { border: 0.6px solid #c9c7c3; padding: 3px 5px; vertical-align: top; }
+  tr { page-break-inside: avoid; }
+  td:first-child { font-weight: 600; }
+  .plain td:first-child { font-weight: 400; }
+  ol, ul { margin: 0 0 5px; padding-left: 16px; }
+  li { margin: 0 0 2px; }
+  .need { font-size: 10pt; font-weight: 500; margin: 2px 0 4px; }
+  .sources { font-size: 7.8pt; columns: 2; column-gap: 16px; }
+  .sources li { break-inside: avoid; }
+  a { color: #0b57d0; text-decoration: none; }
+  .links { margin-top: 8px; padding-top: 5px; border-top: 0.6px solid #c9c7c3; font-size: 8.3pt; }
+  .num { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+
+<h1>Discovery Report: From Order to Doorstep Without Dropping a Parcel</h1>
+<div class="meta"><b>Lab</b> From Order to Doorstep Without Dropping a Parcel (Serverless and Event Driven Applications on AWS, Week 6) &nbsp;|&nbsp; <b>Name</b> Jordan Steve &nbsp;|&nbsp; <b>Date</b> 2026-12-18 &nbsp;|&nbsp; <b>Client</b> Onward Logistics. No credentials appear in this document or in the repository.</div>
+
+<h2>1. What you found</h2>
+
+<h3>The client's need</h3>
+<p class="need">Onward needs every order to reach a rider and every delivery to be confirmed to its customer exactly once, even when one part of the system breaks on a busy day, without paying for machines that sit idle at night.</p>
+
+<h3>Solutions that exist</h3>
+<table>
+<tr><th style="width:20%">Solution</th><th style="width:34%">How it works</th><th>Trade off for this client</th></tr>
+<tr><td>Servers with one shared database</td><td>One app on EC2 or containers behind a load balancer; placing an order writes the database and sends the emails in the same request.</td><td>Strength: familiar, one codebase. Weakness: one slow or failing call (email) fails the whole order, which is exactly Onward's last incident; it bills all night; the small team patches and scales it.</td></tr>
+<tr><td>Serverless, calling each other</td><td>API Gateway and Lambda, but the order function calls the email and rider functions directly.</td><td>Strength: no idle compute. Weakness: still coupled. If email is down the order either fails or the email is lost, with nothing to replay.</td></tr>
+<tr><td>Serverless, event driven (chosen)</td><td>Each part saves its own data and announces a fact (<i>OrderPlaced</i>); every interested part reads it from its own queue.</td><td>Strength: a broken part only delays its own work, and costs follow use. Weakness: steps finish seconds apart, duplicates must be handled, and there are more pieces to watch.</td></tr>
+</table>
+
+<h3>Two approaches compared</h3>
+<table>
+<tr><th style="width:14%">Concern</th><th style="width:43%">Traditional servers</th><th>Serverless, event driven</th></tr>
+<tr><td>Failure</td><td>Steps run in a chain; one failing dependency blocks the request, and work in flight is lost when a server dies.</td><td>Each consumer has its own queue and dead-letter queue (DLQ); a failed part's work waits up to 14 days and is retried, while the others carry on.</td></tr>
+<tr><td>Cost when idle</td><td>About $50 to $60 a month for two small instances, a load balancer and a database, even with no orders.</td><td class="num">About $1.70 a month at list price: a secret ($0.40) and Lambda's polling of the queues (about $1.30).</td></tr>
+<tr><td>Cost under load</td><td>Steps up in whole instances, sized for the peak.</td><td class="num">About $0.23 per 1,000 orders; $4.31 for a month of 10,000 orders. 60% of it is email.</td></tr>
+<tr><td>Scaling</td><td>Capacity planning and auto scaling rules; a surge can outrun them.</td><td>Lambda, SQS and DynamoDB on-demand scale per request; queues absorb a burst; API throttling caps runaway cost.</td></tr>
+<tr><td>Running it</td><td>Patching, OS updates, capacity reviews, on-call for machines.</td><td>No machines. The work is watching queue depth and DLQs, and redriving after a fix.</td></tr>
+</table>
+
+<h3>What happens with no solution</h3>
+<p>Onward already knows the cost: an email fault blocked ordering on a sales day. Documented incidents show how this grows:</p>
+<ul>
+<li><b>Peak load on fixed capacity.</b> Amazon's site failed in the first hour of Prime Day 2018. Analysts estimated the lost sales at $72 million to $99 million (third-party estimates, not Amazon's figures). Onward's sales days are where an undersized system hurts most.</li>
+<li><b>One dependency stops deliveries.</b> On 7 December 2021 an AWS outage in us-east-1 left Amazon's own drivers unable to get routes or parcels and stopped warehouse scanners. Delivery work that cannot wait and resume is simply lost.</li>
+<li><b>Failures become a regulatory matter.</b> TSB's 2018 platform migration locked customers out for weeks. The UK regulators fined it £48.65 million in 2022 for operational resilience failings, on top of £32.7 million paid to customers. Onward's priorities to protect data and be audit-ready point the same way.</li>
+</ul>
+
+<h3>Sources</h3>
+<ul class="sources">
+<li><a href="https://www.retailgazette.co.uk/blog/2018/07/amazon-prime-day-loses-90m-due-outage-still-breaks-records/">Retail Gazette: Prime Day 2018 outage, about $90m</a></li>
+<li><a href="https://businessinsider.in/amazons-one-hour-of-downtime-on-prime-day-may-have-cost-it-between-72-million-and-99-million-in-lost-sales/amp_articleshow/65058274.cms">Business Insider: $72m to $99m estimate</a></li>
+<li><a href="https://www.cnbc.com/2021/12/09/how-the-aws-outage-wreaked-havoc-across-the-us.html">CNBC: how the AWS outage wreaked havoc, Dec 2021</a></li>
+<li><a href="https://datacenterdynamics.com/en/news/aws-outage-brought-amazon-warehouse-operations-to-a-halt">DatacenterDynamics: outage halted Amazon warehouses</a></li>
+<li><a href="https://www.fca.org.uk/news/press-releases/tsb-fined-ps4865m-operational-resilience-failings">FCA: TSB fined £48.65m</a></li>
+<li><a href="https://www.bankofengland.co.uk/news/2022/december/tsb-fined-for-operational-resilience-failings">Bank of England (PRA): TSB fine</a></li>
+<li><a href="https://docs.aws.amazon.com/eventbridge/latest/pipes-reference/">AWS docs: EventBridge Pipes</a> · <a href="https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/Streams.html">DynamoDB Streams</a></li>
+<li><a href="https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html">AWS docs: Lambda with SQS, partial batch failures</a></li>
+<li><a href="https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-dead-letter-queues.html">AWS docs: SQS dead-letter queues and redrive</a></li>
+<li><a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/PresignedUrlUploadObject.html">AWS docs: S3 presigned uploads</a> · <a href="https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-user-groups.html">Cognito groups</a></li>
+<li><a href="https://microservices.io/patterns/data/transactional-outbox.html">microservices.io: Transactional outbox pattern</a></li>
+<li><a href="https://calculator.aws/#/estimate?id=550ba88c7dd403950ba1c3b2ce7b7d8624df880a">AWS Pricing Calculator: this design's estimate</a></li>
+</ul>
+
+<h2>2. The business value of your solution</h2>
+
+<h3>Your chosen approach</h3>
+<p>An event driven, fully serverless system in four parts that never call each other: <b>taking orders</b>, <b>alerting riders</b>, <b>handling deliveries</b> and <b>alerting customers</b>. Each part keeps its own DynamoDB table. When a part saves something, the table's change stream is published as a fact on an EventBridge bus (a transactional outbox, so a saved order can never go unannounced). Each consumer reads facts from its own SQS queue with a dead-letter queue, and records each email before sending so a repeated message does no harm. It suits Onward better than the alternatives because it removes the failure the company already suffered, bills almost nothing at night, needs no servers for a small team, and is defined in one SAM template (a root stack with one nested stack per part) released from Git. Test runs in Ireland (eu-west-1); production deploys to Frankfurt (eu-central-1) from the same template with only parameters changed. Every service used is available in both, and list prices are lower than in Cape Town (af-south-1), which stays an option if the data-protection review requires data to stay in Africa.</p>
+
+<h3>Services you will use</h3>
+<table>
+<tr><th style="width:17%">Capability: service</th><th style="width:42%">The job it does, and how it is set up</th><th>Why this service; options rejected</th></tr>
+<tr><td>Who a user is: Cognito user pool</td><td>Sign-up and sign-in; groups <i>customers</i> and <i>riders</i>. A sign-up trigger always puts new users in customers; riders are created by a custom resource in the template, with a temporary password from Cognito.</td><td>Managed passwords and tokens; only an admin can change a group. Rejected: our own user table (we would hold passwords), IAM users (not for the public).</td></tr>
+<tr><td>Front door: API Gateway HTTP API</td><td>Four routes with a JWT authorizer that checks the Cognito token; throttled to 25 requests/s (burst 50). Each function also checks the role claim.</td><td>Cheapest API type with built-in JWT checks. Rejected: REST API (higher price, features not needed), Lambda function URLs (no authorizer or throttling).</td></tr>
+<tr><td>Running code: Lambda</td><td>13 small Python functions on Arm, 256 MB, one job each.</td><td>No idle compute, scales per request. Rejected: EC2 and ECS (servers, idle cost), Step Functions (one central workflow would couple the parts).</td></tr>
+<tr><td>Holding data: DynamoDB on-demand</td><td>Orders table, Deliveries table (index of open orders without the customer id), and one sent-once table per notifier. Streams on the two main tables.</td><td>Pay per request, no connections to manage. Rejected: RDS or Aurora (minimum capacity bills at night), one shared table (parts would reach into each other's data).</td></tr>
+<tr><td>Announcing facts: EventBridge bus and Pipes</td><td>Custom bus with rules per consumer and a 14-day archive for replay. Two Pipes read the table streams and publish <i>OrderPlaced</i> and <i>OrderDelivered</i>, retrying up to 100 times, then to their own DLQ.</td><td>Routing by event content, archive and replay, and no code between save and announce. Rejected: SNS fan-out (no archive or replay), publishing from the handler after saving (a crash in between loses the event), a scheduled outbox poller (runs while idle).</td></tr>
+<tr><td>Not losing work: SQS and DLQs</td><td>One queue per consumer: messages kept 14 days, 60 s visibility, after 3 failed tries a message moves to the DLQ for inspection and redrive. Partial batch failures, so one bad message never blocks the rest.</td><td>A buffer you can see and redrive per part. Rejected: EventBridge straight to Lambda (no visible backlog per part), FIFO queues (duplicate detection lasts only 5 minutes; the sent-once tables do this better).</td></tr>
+<tr><td>Rider email: SNS topic</td><td>Riders subscribe by email when seeded; they confirm once and then get every new order.</td><td>Fits "no setup beyond confirming the email". Rejected: SES per rider (would need the rider list in code).</td></tr>
+<tr><td>Customer email: SES</td><td>Sends the delivered email to the one customer, whose address is looked up from Cognito by id at send time.</td><td>Targets one person; the address never travels in events. Rejected: SNS (cannot address one customer without a subscription each).</td></tr>
+<tr><td>Photos: S3</td><td>Private bucket, Block Public Access, SSL only. The API returns a presigned POST valid 5 minutes for one key, images only, up to 10 MB; the browser uploads straight to S3. Object Created goes to EventBridge and a queue.</td><td>Large files never pass through or bill our code. Rejected: upload through the API (payload limits and cost), a public bucket.</td></tr>
+<tr><td>Web app: Amplify Hosting</td><td>Builds the one web app from GitHub on each push; the GitHub token is read from Secrets Manager at deploy time.</td><td>Hosting defined in the same template, no token in the repo. Rejected: S3 and CloudFront (more to build for a static app).</td></tr>
+<tr><td>Delivery of changes: SAM and GitHub Actions</td><td>Root template plus nested stacks; a test and a prod environment in two Regions; the pipeline uses OIDC, so no AWS keys exist.</td><td>Required by the brief, and repeatable. Names follow <i>onward-&lt;env&gt;-&lt;purpose&gt;</i>; tags Project, Owner, Environment.</td></tr>
+</table>
+
+<h3>How it fits together: from order to customer</h3>
+<ol>
+<li>The customer places an order. The API checks the token, the function checks the role and saves one row in the Orders table. That is the only thing the customer waits for.</li>
+<li>The Orders stream feeds a Pipe that publishes <i>OrderPlaced</i>. Rules copy it into the <i>rider-alerts</i> queue and the <i>delivery-intake</i> queue.</li>
+<li>Rider alerts claims a sent-once record, then publishes to SNS: every rider gets one email. Delivery intake saves an open delivery that riders see in the app.</li>
+<li>The rider asks for an upload slot and the browser sends the photo straight to S3. The upload event, through its queue, marks the delivery delivered with a conditional write.</li>
+<li>The Deliveries stream feeds a Pipe that publishes <i>OrderDelivered</i>, into the <i>order-status</i> queue (the order shows as delivered) and the <i>customer-alerts</i> queue (one SES email to that customer only).</li>
+</ol>
+<table class="plain">
+<tr><th style="width:17%">If a part is…</th><th>What happens to the message</th></tr>
+<tr><td><b>Broken</b></td><td>Its messages stay in its own queue (14 days), or move to its DLQ after 3 tries. Every other queue keeps flowing, so orders and deliveries continue. After the fix the queue drains or the DLQ is redriven; nothing is lost. If the bus itself cannot be reached, the Pipe retries and the 14-day archive allows a replay.</td></tr>
+<tr><td><b>Slow</b></td><td>The queue absorbs the backlog; a message is retried only after 60 s. Customers and riders are not slowed down, because their request only writes one row.</td></tr>
+<tr><td><b>Sending twice</b></td><td>Delivery is at least once, so each consumer is idempotent: a conditional write before every email, and status changes that only apply once. A repeat is recognised and skipped.</td></tr>
+<tr><td><b>Unreadable</b></td><td>A malformed message fails 3 times and is set aside in the DLQ with its reason in the logs; good messages in the same batch are processed.</td></tr>
+</table>
+
+<h3>Who benefits, and how you will know</h3>
+<table>
+<tr><th style="width:15%">Stakeholder</th><th style="width:43%">Requirement and how it is met</th><th>How you would know</th></tr>
+<tr><td>Chief Technology Officer</td><td>A broken part never stops the others, and missed work is done later: separate queues, DLQs, redrive and archive.</td><td>Break rider alerts: orders still go through. Repair: the queue drains and every rider email arrives.</td></tr>
+<tr><td>Head of Operations</td><td>Every order reaches the riders and every delivery is confirmed once: the outbox, retries and sent-once tables.</td><td>Each order produces one rider email per rider and one customer email; replaying a message sends nothing new.</td></tr>
+<tr><td>Head of Security</td><td>Roles are enforced by the backend, sign-up can never make a rider, riders never see customer details, photos are private and bypass our code.</td><td>A customer token calling a rider route gets 403; a direct photo URL gets 403; the riders' list holds no email or customer id.</td></tr>
+<tr><td>Finance Lead</td><td>Cost when idle and per 1,000 orders, with reasons.</td><td>The shared calculator estimate: about $1.70 a month idle, about $0.23 per 1,000 orders; the bill is split by the Project and Environment tags.</td></tr>
+<tr><td>Customers and riders</td><td>Sign up or sign in, order or deliver, on one web app that shows the right screens.</td><td>A customer sees the order go from waiting to delivered; a rider sees open orders and completes one with a photo.</td></tr>
+</table>
+
+<h3>Limits and risks of your design</h3>
+<ul>
+<li><b>One Region at a time.</b> A Region outage (as in December 2021) stops the system until it is restored or prod is deployed elsewhere. Production in Frankfurt is ready to deploy, not running in parallel.</li>
+<li><b>Data location.</b> Customer data is held in the EU. Onward's data-protection obligations for cross-border transfers need a legal check; Cape Town is the alternative.</li>
+<li><b>Email edge cases.</b> If a worker crashes after SES accepts an email but before the send is recorded, a retry 30 s later can send it again. The window is small but not zero. SES also starts in sandbox mode, so production needs SES production access.</li>
+<li><b>Pipe DLQ holds pointers, not copies.</b> Stream records expire after 24 hours, so recovery after a long Pipe failure relies on the bus archive replay.</li>
+<li><b>Not quite zero when idle.</b> Lambda's polling of five queues costs about $1.30 a month; merging queues would save it but remove each part's own buffer.</li>
+<li><b>Not covered:</b> payments, assigning an order to one rider (all riders see all open orders), and alarms on DLQ depth (checked by hand today). The CI pipeline role is not bootstrapped yet, so deploys so far ran from a workstation.</li>
+</ul>
+
+<div class="links"><b>Evidence and links:</b> live app <a href="https://main.dtwjjbvub2bs5.amplifyapp.com">main.dtwjjbvub2bs5.amplifyapp.com</a> &nbsp;|&nbsp; repository <a href="https://github.com/danjor667/onward-serverless">github.com/danjor667/onward-serverless</a> &nbsp;|&nbsp; architecture diagram <a href="https://app.diagrams.net/#Uhttps%3A%2F%2Fraw.githubusercontent.com%2Fdanjor667%2Fonward-serverless%2Fmain%2Fdocs%2Farchitecture.drawio">open in draw.io</a> &nbsp;|&nbsp; cost estimate <a href="https://calculator.aws/#/estimate?id=550ba88c7dd403950ba1c3b2ce7b7d8624df880a">AWS Pricing Calculator</a></div>
+
+</body>
+</html>

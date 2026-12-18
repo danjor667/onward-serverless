@@ -4,6 +4,9 @@ An event-driven ordering and delivery system on AWS, built with AWS SAM. The app
 the infrastructure live in this one repository: `template.yaml` and its nested stacks in `stacks/` define everything,
 including the Amplify-hosted frontend.
 
+- **Architecture diagram:** [open in draw.io](https://app.diagrams.net/#Uhttps%3A%2F%2Fraw.githubusercontent.com%2Fdanjor667%2Fonward-serverless%2Fmain%2Fdocs%2Farchitecture.drawio) (source: [docs/architecture.drawio](docs/architecture.drawio))
+- **Cost estimate:** [AWS Pricing Calculator](https://calculator.aws/#/estimate?id=550ba88c7dd403950ba1c3b2ce7b7d8624df880a): $4.31 a month at 10,000 orders, about $1.70 idle; details in [docs/cost.md](docs/cost.md)
+
 ## How it fits together
 
 ```
@@ -69,6 +72,7 @@ frontend/public/           static web app, no build step (waybill UI)
 scripts/demo.sh            live-review helper: break, repair, poison, DLQ, redrive
 tests/unit/                pytest suite
 docs/cost.md               idle cost and cost per 1,000 orders
+docs/architecture.drawio   the architecture diagram (open with draw.io)
 ```
 
 ## Prerequisites
